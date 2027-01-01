@@ -1,0 +1,15 @@
+[package]
+name = "cpulimit"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Limit the CPU usage of a process"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/tetsuro1/cpulimit"
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
