@@ -3,6 +3,7 @@
  * cpulimit - a CPU limiter for Linux
  *
  * Copyright (C) 2005-2012, by:  Angelo Marletta <angelo dot marletta at gmail dot com> 
+ * Modified 2027-01-01: process lookup, release and resume of lost processes
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -25,7 +26,13 @@
 #include <sys/time.h>
 #include <signal.h>
 
-#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <libgen.h>
+#endif
 
 #include "process_iterator.h"
 #include "process_group.h"
@@ -34,10 +41,33 @@
 // look for a process by pid
 // search_pid   : pid of the wanted process
 // return:  pid of the found process, if successful
-//          negative pid, if the process does not exist or if the signal fails
+//          0, if the process does not exist
+//          negative pid, if it exists but it's not possible to control it
 int find_process_by_pid(pid_t pid)
 {
-	return (kill(pid,0)==0) ? pid : -pid;
+	if (kill(pid,0)==0) return pid;
+	return errno==EPERM ? -pid : 0;
+}
+
+// check whether a process is an instance of the wanted program
+// name: file name or path name of the executable
+static int match_process_name(struct process *proc, const char *name)
+{
+	if (name[0] == '\0') return 0;
+	if (strchr(name, '/') == NULL)
+		return strcmp(basename(proc->command), name) == 0;
+	if (strcmp(proc->command, name) == 0) return 1;
+#ifdef __linux__
+	//the command line can hold a different path, so look at the actual executable
+	char link[32], exe[PATH_MAX+1], path[PATH_MAX+1];
+	snprintf(link, sizeof(link), "/proc/%d/exe", (int)proc->pid);
+	ssize_t len = readlink(link, exe, sizeof(exe)-1);
+	if (len < 0 || realpath(name, path) == NULL) return 0;
+	exe[len] = '\0';
+	return strcmp(exe, path) == 0;
+#else
+	return 0;
+#endif
 }
 
 // look for a process with a given name
@@ -49,7 +79,7 @@ int find_process_by_pid(pid_t pid)
 int find_process_by_name(const char *process_name)
 {
 	//pid of the target process
-	pid_t pid = -1;
+	pid_t pid = 0;
 
 	//process iterator
 	struct process_iterator it;
@@ -61,21 +91,15 @@ int find_process_by_name(const char *process_name)
 	while (get_next_process(&it, &proc) != -1)
 	{
 		//process found
-		if (strncmp(basename(proc.command), process_name, strlen(process_name))==0 && kill(pid,SIGCONT)==0) {
+		if (match_process_name(&proc, process_name)) {
+			pid_t ret = find_process_by_pid(proc.pid);
+			if (ret != 0) pid = ret;
 			//process is ok!
-			pid = proc.pid;
-			break;
+			if (ret > 0) break;
 		}
 	}
 	if (close_process_iterator(&it) != 0) exit(1);
-	if (pid >= 0) {
-		//ok, the process was found
-		return pid;
-	}
-	else {
-		//process not found
-		return 0;
-	}
+	return pid;
 }
 
 int init_process_group(struct process_group *pgroup, int target_pid, int include_children)
@@ -109,9 +133,29 @@ int close_process_group(struct process_group *pgroup)
 	return 0;
 }
 
-void remove_terminated_processes(struct process_group *pgroup)
+//forget the processes that were not found by the last update
+static void remove_terminated_processes(struct process_group *pgroup)
 {
-	//TODO
+	int i;
+	int size = sizeof(pgroup->proctable) / sizeof(struct process*);
+	for (i=0; i<size; i++) {
+		if (pgroup->proctable[i] == NULL) continue;
+		struct list_node *node = pgroup->proctable[i]->first;
+		while (node != NULL) {
+			struct list_node *next_node = node->next;
+			struct process *p = (struct process*)(node->data);
+			if (!p->alive) {
+				//it may have left the group without terminating (i.e. its parent died)
+				//in that case nobody else would resume it
+				kill(p->pid, SIGCONT);
+				destroy_node(pgroup->proctable[i], node);
+			}
+			else {
+				p->alive = 0;
+			}
+			node = next_node;
+		}
+	}
 }
 
 //return t1-t2 in microseconds (no overflow checks, so better watch out!)
@@ -144,6 +188,9 @@ void update_process_group(struct process_group *pgroup)
 //		struct timeval t;
 //		gettimeofday(&t, NULL);
 //		printf("T=%ld.%ld PID=%d PPID=%d START=%d CPUTIME=%d\n", t.tv_sec, t.tv_usec, tmp_process.pid, tmp_process.ppid, tmp_process.starttime, tmp_process.cputime);
+		//never control ourselves: once stopped, nobody could resume the group
+		if (tmp_process.pid == getpid()) continue;
+		tmp_process.alive = 1;
 		int hashkey = pid_hashfn(tmp_process.pid);
 		if (pgroup->proctable[hashkey] == NULL)
 		{
@@ -171,9 +218,14 @@ void update_process_group(struct process_group *pgroup)
 			}
 			else
 			{
-				assert(tmp_process.pid == p->pid);
-				assert(tmp_process.starttime == p->starttime);
 				add_elem(pgroup->proclist, p);
+				p->alive = 1;
+				if (tmp_process.starttime != p->starttime || tmp_process.cputime < p->cputime) {
+					//the pid has been reused by a new process
+					tmp_process.cpu_usage = -1;
+					memcpy(p, &tmp_process, sizeof(struct process));
+					continue;
+				}
 				if (dt < MIN_DT) continue;
 				//process exists. update CPU usage
 				double sample = 1.0 * (tmp_process.cputime - p->cputime) / dt;
@@ -190,6 +242,7 @@ void update_process_group(struct process_group *pgroup)
 		}
 	}
 	close_process_iterator(&it);
+	remove_terminated_processes(pgroup);
 	if (dt < MIN_DT) return;
 	pgroup->last_update = now;
 }
@@ -200,6 +253,6 @@ int remove_process(struct process_group *pgroup, int pid)
 	if (pgroup->proctable[hashkey] == NULL) return 1; //nothing to delete
 	struct list_node *node = (struct list_node*)locate_node(pgroup->proctable[hashkey], &pid);
 	if (node == NULL) return 2;
-	delete_node(pgroup->proctable[hashkey], node);
+	destroy_node(pgroup->proctable[hashkey], node);
 	return 0;
 }

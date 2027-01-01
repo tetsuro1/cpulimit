@@ -3,6 +3,7 @@
  * cpulimit - a CPU limiter for Linux
  *
  * Copyright (C) 2005-2012, by:  Angelo Marletta <angelo dot marletta at gmail dot com> 
+ * Modified 2027-01-01: safer termination, argument checks, build fixes
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -35,16 +36,15 @@
 #include <signal.h>
 #include <string.h>
 #include <errno.h>
-#include <string.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/sysctl.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 
-#ifdef __APPLE__ || __FREEBSD__
-#include <libgen.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
 #endif
 
 #include "process_group.h"
@@ -92,10 +92,40 @@ int verbose = 0;
 //lazy mode (exits if there is no process)
 int lazy = 0;
 
-//SIGINT and SIGTERM signal handler
-static void quit(int sig)
+//set by the signal handler when cpulimit has to terminate
+static volatile sig_atomic_t quit_requested = 0;
+
+//handler of the signals that terminate cpulimit
+//the target could be stopped now, so let limit_process() resume it before leaving
+static void request_quit(int sig)
 {
-	//let all the processes continue if stopped
+	quit_requested = 1;
+}
+
+//same as above, for the process which is only waiting for the command to finish
+static void quit_now(int sig)
+{
+	_exit(0);
+}
+
+static void set_quit_handler(void (*handler)(int))
+{
+	static const int signals[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE };
+	struct sigaction action, old;
+	size_t i;
+	memset(&action, 0, sizeof(action));
+	action.sa_handler = handler;
+	sigemptyset(&action.sa_mask);
+	for (i=0; i<sizeof(signals)/sizeof(signals[0]); i++) {
+		//don't catch SIGHUP if we are running under nohup
+		if (signals[i] == SIGHUP && sigaction(SIGHUP, NULL, &old) == 0 && old.sa_handler == SIG_IGN) continue;
+		sigaction(signals[i], &action, NULL);
+	}
+}
+
+//let all the processes continue if stopped, then exit
+static void quit()
+{
 	struct list_node *node = NULL;
 	if (pgroup.proclist != NULL)
 	{
@@ -109,6 +139,18 @@ static void quit(int sig)
 	printf("\r");
 	fflush(stdout);
 	exit(0);
+}
+
+//parse a whole string as a decimal integer
+//return 0 if successful, -1 if it's malformed or out of range
+static int parse_int(const char *str, int *value)
+{
+	char *end;
+	errno = 0;
+	long n = strtol(str, &end, 10);
+	if (end == str || *end != '\0' || errno != 0 || n < INT_MIN || n > INT_MAX) return -1;
+	*value = n;
+	return 0;
 }
 
 //return t1-t2 in microseconds (no overflow checks, so better watch out!)
@@ -220,6 +262,8 @@ void limit_process(pid_t pid, double limit, int include_children)
 	//1 means that the process are using all the twork slice
 	double workingrate = -1;
 	while(1) {
+		if (quit_requested) quit();
+
 		update_process_group(&pgroup);
 
 		if (pgroup.proclist->count==0) {
@@ -244,15 +288,16 @@ void limit_process(pid_t pid, double limit, int include_children)
 		//adjust work and sleep time slices
 		if (pcpu < 0) {
 			//it's the 1st cycle, initialize workingrate
+			//limit can be over 1 on multiprocessor systems, but the slot can't be exceeded
 			pcpu = limit;
-			workingrate = limit;
-			twork.tv_nsec = TIME_SLOT * limit * 1000;
+			workingrate = MIN(limit, 1);
 		}
 		else {
 			//adjust workingrate
-			workingrate = MIN(workingrate / pcpu * limit, 1);
-			twork.tv_nsec = TIME_SLOT * 1000 * workingrate;
+			//(an idle process has pcpu=0, avoid the division by zero)
+			workingrate = MIN(workingrate / MAX(pcpu, 1e-9) * limit, 1);
 		}
+		twork.tv_nsec = TIME_SLOT * 1000 * workingrate;
 		tsleep.tv_nsec = TIME_SLOT * 1000 - twork.tv_nsec;
 
 		if (verbose) {
@@ -353,7 +398,7 @@ int main(int argc, char **argv) {
 		next_option = getopt_long(argc, argv, short_options,long_options, &option_index);
 		switch(next_option) {
 			case 'p':
-				pid = atoi(optarg);
+				if (parse_int(optarg, &pid) != 0) pid = -1;
 				pid_ok = 1;
 				break;
 			case 'e':
@@ -361,7 +406,7 @@ int main(int argc, char **argv) {
 				exe_ok = 1;
 				break;
 			case 'l':
-				perclimit = atoi(optarg);
+				if (parse_int(optarg, &perclimit) != 0) perclimit = -1;
 				limit_ok = 1;
 				break;
 			case 'v':
@@ -421,8 +466,7 @@ int main(int argc, char **argv) {
 	}
 
 	//all arguments are ok!
-	signal(SIGINT, quit);
-	signal(SIGTERM, quit);
+	set_quit_handler(request_quit);
 
 	//print the number of available cpu
 	if (verbose) printf("%d cpu detected\n", NCPU);
@@ -447,6 +491,8 @@ int main(int argc, char **argv) {
 			printf("'\n");
 		}
 		
+		//don't let the children inherit (and print again) buffered output
+		fflush(stdout);
 		int child = fork();
 		if (child < 0) {
 			exit(EXIT_FAILURE);
@@ -467,6 +513,8 @@ int main(int argc, char **argv) {
 			}
 			else if (limiter > 0) {
 				//parent
+				set_quit_handler(quit_now);
+				if (quit_requested) quit();
 				int status_process;
 				int status_limiter;
 				waitpid(child, &status_process, 0);
@@ -523,7 +571,9 @@ int main(int argc, char **argv) {
 			limit_process(pid, limit, include_children);
 		}
 		if (lazy) break;
+		if (quit_requested) quit();
 		sleep(2);
+		if (quit_requested) quit();
 	};
 	
 	exit(0);

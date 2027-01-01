@@ -6,6 +6,7 @@ The control of the used CPU amount is done sending SIGSTOP and SIGCONT POSIX sig
 All the children processes and threads of the specified process will share the same percentage of CPU.
 
 Developed by Angelo Marletta.
+This is a modified version, with bug fixes made on 2027-01-01 (see the git history).
 Please send your feedback, bug reports, feature requests or just thanks.
 
 
@@ -33,6 +34,10 @@ On FreeBSD:
 Run unit tests:
 
     $ ./tests/process_iterator_test
+
+Run end-to-end tests (Linux only, it takes about 30 seconds):
+
+    $ ./tests/run_tests.sh
 
 
 Contributions

@@ -3,6 +3,7 @@
  * cpulimit - a CPU limiter for Linux
  *
  * Copyright (C) 2005-2012, by:  Angelo Marletta <angelo dot marletta at gmail dot com> 
+ * Modified 2027-01-01: work in small pid namespaces
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -28,7 +29,7 @@
 #include <signal.h>
 #include <string.h>
 
-#ifdef __APPLE__ || __FREEBSD__
+#ifdef __APPLE__
 #include <libgen.h>
 #endif
 
@@ -122,34 +123,48 @@ void test_all_processes()
 	filter.include_children = 0;
 	init_process_iterator(&it, &filter);
 	int count = 0;
+	int found = 0;
 //	time_t now = time(NULL);
 	while (get_next_process(&it, &process) == 0)
 	{
 		if (process.pid == getpid())
 		{
+			found++;
 			assert(process.ppid == getppid());
 			assert(process.cputime < 100);
 //			assert(process.starttime == now || process.starttime == now - 1);
 		}
 		count++;
 	}
-	assert(count >= 10);
+	assert(count >= 1);
+	assert(found == 1);
 	close_process_iterator(&it);
 }
 
 void test_process_group_all()
 {
 	struct process_group pgroup;
+	pid_t child = fork();
+	if (child == 0)
+	{
+		//child is supposed to be killed by the parent :/
+		sleep(1);
+		exit(1);
+	}
 	assert(init_process_group(&pgroup, 0, 0) == 0);
 	update_process_group(&pgroup);
 	struct list_node *node = NULL;
 	int count = 0;
 	for (node=pgroup.proclist->first; node!= NULL; node=node->next) {
-		count++;
+		struct process *p = (struct process*)(node->data);
+		//the group must not include ourselves
+		assert(p->pid != getpid());
+		if (p->pid == child) count++;
 	}
-	assert(count > 10);
+	assert(count == 1);
 	update_process_group(&pgroup);
 	assert(close_process_group(&pgroup) == 0);
+	kill(child, SIGINT);
 }
 
 void test_process_group_single(int include_children)

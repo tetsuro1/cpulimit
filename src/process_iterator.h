@@ -3,6 +3,7 @@
  * cpulimit - a CPU limiter for Linux
  *
  * Copyright (C) 2005-2012, by:  Angelo Marletta <angelo dot marletta at gmail dot com> 
+ * Modified 2027-01-01: wider cputime, new field "alive"
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -58,9 +59,11 @@ struct process {
 	//start time (unix timestamp)
 	int starttime;
 	//cputime used by the process (in milliseconds)
-	int cputime;
+	long long cputime;
 	//actual cpu usage estimation (value in range 0-1)
 	double cpu_usage;
+	//whether the process was found by the last update of its process group
+	int alive;
 	//absolute path of the executable file
 	char command[PATH_MAX+1];
 };

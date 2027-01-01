@@ -3,6 +3,7 @@
  * cpulimit - a CPU limiter for Linux
  *
  * Copyright (C) 2005-2012, by:  Angelo Marletta <angelo dot marletta at gmail dot com> 
+ * Modified 2027-01-01: rewritten parsing of /proc/PID/stat
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -68,40 +69,48 @@ int init_process_iterator(struct process_iterator *it, struct process_filter *fi
 	return 0;
 }
 
+//read /proc/<pid>/stat and split it after the command name
+//the name is enclosed in parentheses and can contain anything, even spaces and parentheses
+//return: pointer to the 3rd field (state) inside buffer, NULL on error
+static char *read_stat(pid_t pid, char *buffer, size_t size)
+{
+	char statfile[32];
+	snprintf(statfile, sizeof(statfile), "/proc/%d/stat", (int)pid);
+	FILE *fd = fopen(statfile, "r");
+	if (fd==NULL) return NULL;
+	size_t len = fread(buffer, 1, size-1, fd);
+	fclose(fd);
+	buffer[len] = '\0';
+	char *end = strrchr(buffer, ')');
+	if (end==NULL || end[1]!=' ') return NULL;
+	return end + 2;
+}
+
 static int read_process_info(pid_t pid, struct process *p)
 {
-	static char buffer[1024];
-	static char statfile[32];
-	static char exefile[1024];
+	char buffer[1024];
+	char cmdfile[32];
+	int ppid;
+	char state;
+	unsigned long long utime, stime, starttime;
 	p->pid = pid;
 	//read stat file
-	sprintf(statfile, "/proc/%d/stat", p->pid);
-	FILE *fd = fopen(statfile, "r");
-	if (fd==NULL) return -1;
-	if (fgets(buffer, sizeof(buffer), fd)==NULL) {
-		fclose(fd);
-		return -1;
-	}
-	fclose(fd);
-	char *token = strtok(buffer, " ");
-	int i;
-	for (i=0; i<3; i++) token = strtok(NULL, " ");
-	p->ppid = atoi(token);
-	for (i=0; i<10; i++)
-		token = strtok(NULL, " ");
-	p->cputime = atoi(token) * 1000 / HZ;
-	token = strtok(NULL, " ");
-	p->cputime += atoi(token) * 1000 / HZ;
-	for (i=0; i<7; i++)
-		token = strtok(NULL, " ");
-	p->starttime = atoi(token) / sysconf(_SC_CLK_TCK);
+	char *stat = read_stat(pid, buffer, sizeof(buffer));
+	if (stat==NULL) return -1;
+	//fields: 3=state 4=ppid 14=utime 15=stime 22=starttime
+	if (sscanf(stat, "%c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu %*s %*s %*s %*s %*s %*s %llu",
+			&state, &ppid, &utime, &stime, &starttime) != 5) return -1;
+	//zombies are already terminated
+	if (state=='Z' || state=='X') return -1;
+	p->ppid = ppid;
+	p->cputime = (utime + stime) * 1000 / HZ;
+	p->starttime = starttime / HZ;
 	//read command line
-	sprintf(exefile,"/proc/%d/cmdline", p->pid);
-	fd = fopen(exefile, "r");
-	if (fgets(buffer, sizeof(buffer), fd)==NULL) {
-		fclose(fd);
-		return -1;
-	}
+	snprintf(cmdfile, sizeof(cmdfile), "/proc/%d/cmdline", (int)pid);
+	FILE *fd = fopen(cmdfile, "r");
+	if (fd==NULL) return -1;
+	//it's empty for kernel threads, and for a moment while a process is calling exec()
+	if (fgets(buffer, sizeof(buffer), fd)==NULL) buffer[0] = '\0';
 	fclose(fd);
 	strcpy(p->command, buffer);
 	return 0;
@@ -109,20 +118,11 @@ static int read_process_info(pid_t pid, struct process *p)
 
 static pid_t getppid_of(pid_t pid)
 {
-	char statfile[20];
 	char buffer[1024];
-	sprintf(statfile, "/proc/%d/stat", pid);
-	FILE *fd = fopen(statfile, "r");
-	if (fd==NULL) return -1;
-	if (fgets(buffer, sizeof(buffer), fd)==NULL) {
-		fclose(fd);
-		return -1;
-	}
-	fclose(fd);
-	char *token = strtok(buffer, " ");
-	int i;
-	for (i=0; i<3; i++) token = strtok(NULL, " ");
-	return atoi(token);
+	int ppid;
+	char *stat = read_stat(pid, buffer, sizeof(buffer));
+	if (stat==NULL || sscanf(stat, "%*c %d", &ppid) != 1) return -1;
+	return ppid;
 }
 
 static int is_child_of(pid_t child_pid, pid_t parent_pid)
@@ -157,7 +157,8 @@ int get_next_process(struct process_iterator *it, struct process *p)
 			continue;
 		p->pid = atoi(dit->d_name);
 		if (it->filter->pid != 0 && it->filter->pid != p->pid && !is_child_of(p->pid, it->filter->pid)) continue;
-		read_process_info(p->pid, p);
+		//skip zombies and processes terminated in the meantime
+		if (read_process_info(p->pid, p) != 0) continue;
 		//p->starttime += it->boot_time;
 		break;
 	}
